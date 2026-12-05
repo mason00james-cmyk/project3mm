@@ -1,0 +1,116 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Project 3: Action Chunking on PushT</title><style>
+body{font-family:Georgia,'Times New Roman',serif;max-width:880px;margin:0 auto;padding:24px;line-height:1.55;color:#1f2937}
+h1,h2,h3{font-family:Helvetica,Arial,sans-serif;line-height:1.25;color:#111827} h2{border-bottom:2px solid #e5e7eb;padding-bottom:4px;margin-top:36px}
+table{border-collapse:collapse;width:100%;font-size:13px;margin:12px 0;font-family:Helvetica,Arial,sans-serif} td,th{border:1px solid #d1d5db;padding:5px 7px;text-align:center} th{background:#f3f4f6}
+img,video{max-width:100%} figure{margin:18px 0} figcaption{font-size:13px;color:#4b5563} video{display:block;width:340px;margin:8px auto}
+.eq{text-align:center;font-style:italic;margin:12px 0} code{background:#f3f4f6;padding:1px 4px;font-size:90%}
+@media print{video{display:none} body{padding:0;font-size:12px} figure,table{break-inside:avoid} h2,h3{break-after:avoid}}
+@page{size:letter;margin:16mm}
+</style></head><body>
+<h1>Project 3: Action Chunking with MSE Regression and Flow Matching on PushT</h1>
+<p><b>Mason James</b> &middot; Parts 1 and 2 (undergraduate) &middot; December 2026</p>
+
+<h2>Summary</h2>
+<table><tr><th>Policy</th><th>Test score (mean of 3 training seeds)</th><th>Spread of the 3 seed means (std)</th><th>Success rate</th></tr>
+<tr><td>MSE regression</td><td>0.455</td><td>0.057</td><td>5.3%</td></tr>
+<tr><td>Flow matching</td><td>0.682</td><td>0.035</td><td>4.0%</td></tr></table>
+<p>The score is the mean over episodes of the maximum reward in each episode, on test reset seeds 1000&ndash;1099. The flow-matching policy scored higher in all three training runs. Neither policy often crossed the success threshold, and flow matching did not improve the success rate.</p>
+
+<h2>Setup</h2>
+<h3>Starter code and changes</h3>
+<p>The project builds on the <a href="https://github.com/berkeleydeeprlcourse/homework_spring2026/tree/main/hw1">UC Berkeley CS 185/285 (Spring 2026) Assignment 1 starter code</a>. The dataset loader, normalizer, chunk indexing and rollout loop are adapted from it. Changes: whole-episode train/validation split; normalizer fit on training episodes only; caller-chosen reset seeds; recorded policy-noise seeds; success rate and runtime logging; local CSV/JSON logs instead of Weights &amp; Biases. The two policies, losses, sampler, training loop and experiments were written for this project.</p>
+<h3>Common protocol</h3>
+<table><tr><th>Item</th><th>Setting</th></tr>
+<tr><td>Environment</td><td>gym_pusht/PushT-v0, state observations, 300-step limit</td></tr>
+<tr><td>Chunk length / flow steps</td><td>K = 8 / N = 10</td></tr>
+<tr><td>Network</td><td>MLP, three hidden layers of width 128, ReLU</td></tr>
+<tr><td>Optimizer</td><td>Adam, learning rate 3&times;10<sup>&minus;4</sup>, batch 128, 200,000 updates</td></tr>
+<tr><td>Data split</td><td>by episode, 80/20, split seed 42</td></tr>
+<tr><td>Training seeds</td><td>0, 1, 2 (seed 0 designated primary)</td></tr>
+<tr><td>Checkpoint selection</td><td>every 5,000 updates, best mean score on validation reset seeds 0&ndash;49 (ties: lower validation loss)</td></tr>
+<tr><td>Final test</td><td>reset seeds 1000&ndash;1099 (includes the suggested 1000&ndash;1029)</td></tr>
+<tr><td>Policy noise seed</td><td>7,000,000 + reset seed, one generator per episode</td></tr>
+<tr><td>Hardware and software</td><td>2-core Intel Xeon 2.3 GHz CPU, no GPU; Python 3.12.3, PyTorch 2.15.0, gymnasium 1.4.0, gym-pusht 0.1.8, pymunk 6.11.1</td></tr></table>
+
+<h2>Part 1: Action chunking with direct MSE regression</h2>
+<h3>Task 1: Demonstrations</h3>
+<table><tr><th></th><th>Episodes</th><th>Valid chunks</th><th>Observation tensor</th><th>Chunk tensor</th></tr>
+<tr><td>Training</td><td>165</td><td>19,757</td><td>[19757, 5]</td><td>[19757, 8, 2]</td></tr>
+<tr><td>Validation</td><td>41</td><td>4,451</td><td>[4451, 5]</td><td>[4451, 8, 2]</td></tr></table>
+<p>The dataset has 206 episodes and 25,650 steps. The observation is (pusher x, pusher y, T x, T y, T angle). Observations and actions are standardized per feature using training-episode statistics. Predicted actions are denormalized and clipped to the action bounds before execution.</p>
+<figure><img src="figures/demonstration.png" alt="demonstration"><figcaption>One training demonstration. Left: pusher path with the T at its start and end poses and the target. Right: actions compared with pusher positions.</figcaption></figure>
+<p><b>What one action means.</b> An action is a 2-D point: the position, in workspace pixels, that the pusher is told to move toward. It is not a force or a joint command. The simulator's PD controller drives the pusher toward that point, so the pusher lags behind it.</p>
+<p><b>Why a chunk must not cross an episode boundary.</b> The next episode starts from an unrelated reset. A window spanning both would pair an observation with actions chosen for a different scene, including an artificial jump. Only start indices whose 8 actions lie in the same episode are kept, so each episode of length L gives L &minus; 7 chunks. Splitting by episode also matters: neighbouring windows share 7 of 8 actions, so a random window split would leak training data into validation.</p>
+
+<h3>Task 2: MSE policy</h3>
+<p>The network f<sub>&theta;</sub> maps 5 inputs to 16 outputs, reshaped to 8&times;2 (35,856 parameters). It minimizes</p>
+<div class="eq">L<sub>MSE</sub> = E [ (1/2K) &#8214;f<sub>&theta;</sub>(o) &minus; A&#8214;<sub>F</sub><sup>2</sup> ]</div>
+<figure><img src="figures/mse_training.png" alt="MSE training curves"><figcaption>Left: training and validation imitation loss. Right: validation rollout score for three training seeds.</figcaption></figure>
+<p>Validation loss reached its minimum (0.0958) at update 20,500 and then rose while training loss kept falling, a sign of overfitting in the imitation objective. The chosen seed-0 checkpoint (update 145,000) has training loss 0.0194 and validation loss 0.1230, but the best validation rollout score. Each checkpoint file stores the weights and the normalizer.</p>
+<p><b>Why squared-error regression tends toward the conditional mean.</b> For a fixed observation o and any prediction f,</p>
+<div class="eq">E[&#8214;f &minus; A&#8214;<sup>2</sup> | o] = &#8214;f &minus; E[A | o]&#8214;<sup>2</sup> + E[&#8214;A &minus; E[A | o]&#8214;<sup>2</sup> | o]</div>
+<p>The second term does not depend on f, so the minimum is f = E[A | o]. If experts sometimes go left around the T and sometimes right from similar states, the average chunk can point between the two and match neither. This does not imply that an MSE policy must fail; how much it matters depends on the data and is an empirical question.</p>
+
+<h3>Task 3: Evaluation</h3>
+<table><tr><th>Training seed</th><th>Chosen update</th><th>Validation score</th><th>Test score, 100 eps</th><th>Success, 100 eps</th><th>Test score, seeds 1000&ndash;1029</th><th>Success, 1000&ndash;1029</th></tr><tr><td>0</td><td>145,000</td><td>0.602</td><td>0.485 &plusmn; 0.415</td><td>10%</td><td>0.412 &plusmn; 0.388</td><td>10.0%</td></tr><tr><td>1</td><td>60,000</td><td>0.591</td><td>0.389 &plusmn; 0.346</td><td>0%</td><td>0.339 &plusmn; 0.320</td><td>0.0%</td></tr><tr><td>2</td><td>190,000</td><td>0.563</td><td>0.492 &plusmn; 0.374</td><td>6%</td><td>0.431 &plusmn; 0.358</td><td>6.7%</td></tr></table>
+<p>&plusmn; is the standard deviation across episodes. Runtime for the seed-0 checkpoint on 100 episodes: 7.7 s (77 ms per episode, 0.16 ms per policy query), without rendering.</p>
+<h3>Strongest and weakest examples (training seed 0)</h3>
+<figure><img src="figures/mse_strong.png" alt="Strong: reset seed 1045, score 1.00, success after 94 steps."><video src="videos/mse_strong.mp4" controls muted loop playsinline></video><figcaption>Strong: reset seed 1045, score 1.00, success after 94 steps.</figcaption></figure>
+<figure><img src="figures/mse_weak.png" alt="Weak: reset seed 1001, score 0.00. The pusher stays beside the T and the T barely changes from step 75 on."><video src="videos/mse_weak.mp4" controls muted loop playsinline></video><figcaption>Weak: reset seed 1001, score 0.00. The pusher stays beside the T and the T barely changes from step 75 on.</figcaption></figure>
+<p><b>Observed failures.</b> In the weak example above, and in reset seed 1000 (shown in Part 2), the pusher lingers without moving the T for most of the episode. One possible explanation is that the policy is deterministic: if a chunk returns the pusher to a nearly identical state, it tends to repeat the same behaviour. Averaging between different expert choices could also produce hesitant motion. These experiments do not separate the two. Scores are strongly two-sided: across all three seeds, 32% of episodes reach at least 0.8 and 37% stay below 0.2, so the policy is far from uniformly bad.</p>
+<p><b>Low imitation loss is not high task performance.</b> The loss measures the average distance to the expert's next 8 actions at states taken from demonstrations. The score measures what happens when the policy's own actions determine the following states. Small errors can accumulate and lead to states unlike the training data, and a small positional error can decide whether the pusher touches the T at all. Here, validation loss and validation score did not even agree on which checkpoint was best.</p>
+
+<h2>Part 2: Action chunking with conditional flow matching</h2>
+<h3>Task 1: Flow-matching examples</h3>
+<p>For a normalized expert chunk A, noise &epsilon; ~ N(0, I) and time &tau; ~ U[0, 1]:</p>
+<div class="eq">A<sub>&tau;</sub> = (1 &minus; &tau;)&epsilon; + &tau;A, &nbsp;&nbsp; u = A &minus; &epsilon;</div>
+<p>The velocity network v<sub>&theta;</sub>(o, A<sub>&tau;</sub>, &tau;) takes 5 + 16 + 1 = 22 inputs and returns 8&times;2 values.</p>
+<table><tr><th>Check (batch of 4)</th><th>Result</th></tr>
+<tr><td>max |A<sub>&tau;=0</sub> &minus; &epsilon;|</td><td>0</td></tr>
+<tr><td>max |A<sub>&tau;=1</sub> &minus; A|</td><td>0</td></tr>
+<tr><td>Velocity target / network output shape</td><td>[4, 8, 2] / [4, 8, 2]</td></tr>
+<tr><td>Network input size</td><td>22</td></tr></table>
+<p>At sampling time the network receives only the observation, the current noisy chunk and &tau;. The clean expert chunk is never an input.</p>
+
+<h3>Task 2: Training</h3>
+<div class="eq">L<sub>FM</sub> = E [ (1/2K) &#8214;v<sub>&theta;</sub>(o, A<sub>&tau;</sub>, &tau;) &minus; (A &minus; &epsilon;)&#8214;<sub>F</sub><sup>2</sup> ]</div>
+<figure><img src="figures/flow_training.png" alt="flow training curves"><figcaption>Left: training and validation flow-matching loss (validation uses fixed noise and time draws). Right: validation rollout score.</figcaption></figure>
+<p>Training cost matches Part 1: same hidden layers, batch size and number of updates. The differences are the larger input (38,032 against 35,856 parameters) and fresh noise and time draws. Update time per run was 3.6&ndash;4.0 min for MSE and 3.8 min for flow; including validation rollouts, 6.4&ndash;6.7 min and 7.4&ndash;7.5 min. The two methods were trained at the same time, one CPU thread each.</p>
+<p>The seed-0 checkpoint (update 170,000, validation loss 0.2357) was chosen on validation rollouts only and saved unchanged. Its loss cannot be compared with the MSE loss: one is an error in predicted velocity from noisy inputs, the other an error in predicted actions.</p>
+
+<h3>Task 3: Sampling and comparison</h3>
+<p>Each query draws fresh Gaussian noise Z<sub>0</sub> and applies N = 10 forward Euler steps, Z<sub>n+1</sub> = Z<sub>n</sub> + (1/N) v<sub>&theta;</sub>(o, Z<sub>n</sub>, n/N), holding o fixed. Z<sub>N</sub> is denormalized, clipped and executed. The N steps are network evaluations, not pushes; each query still produces K = 8 physical actions.</p>
+<table><tr><th>Training seed</th><th>Chosen update</th><th>Validation score</th><th>Test score, 100 eps</th><th>Success, 100 eps</th><th>Test score, seeds 1000&ndash;1029</th><th>Success, 1000&ndash;1029</th></tr><tr><td>0</td><td>170,000</td><td>0.792</td><td>0.708 &plusmn; 0.302</td><td>4%</td><td>0.690 &plusmn; 0.308</td><td>3.3%</td></tr><tr><td>1</td><td>165,000</td><td>0.776</td><td>0.695 &plusmn; 0.304</td><td>4%</td><td>0.707 &plusmn; 0.289</td><td>3.3%</td></tr><tr><td>2</td><td>180,000</td><td>0.732</td><td>0.642 &plusmn; 0.343</td><td>4%</td><td>0.586 &plusmn; 0.396</td><td>6.7%</td></tr></table>
+<table><tr><th>Comparison (seed-0 checkpoints, 100 test episodes)</th><th>MSE</th><th>Flow</th></tr>
+<tr><td>Score, mean &plusmn; std</td><td>0.485 &plusmn; 0.415</td><td>0.708 &plusmn; 0.302</td></tr>
+<tr><td>Success rate</td><td>10%</td><td>4%</td></tr>
+<tr><td>Total rollout time</td><td>7.7 s</td><td>10.3 s</td></tr>
+<tr><td>Time per policy query</td><td>0.16 ms</td><td>0.64 ms</td></tr></table>
+<table><tr><th>Training seed</th><th>Flow &minus; MSE, same reset seeds</th><th>95% bootstrap interval</th><th>Episodes where flow is higher / MSE is higher</th></tr>
+<tr><td>0</td><td>+0.224</td><td>[0.137, 0.310]</td><td>62 / 34</td></tr><tr><td>1</td><td>+0.306</td><td>[0.223, 0.387]</td><td>76 / 20</td></tr><tr><td>2</td><td>+0.151</td><td>[0.070, 0.230]</td><td>59 / 36</td></tr></table>
+<p>The intervals resample test episodes for a fixed pair of checkpoints; they do not include training-seed variation. On the suggested seeds 1000&ndash;1029 alone, the three-seed averages are 0.394 (MSE) and 0.661 (flow), the same ordering.</p>
+<figure><img src="figures/comparison.png" alt="comparison"><figcaption>Training seed 0. Left: score distributions. Right: each point is one test reset seed.</figcaption></figure>
+
+<h3>Sample variability</h3>
+<figure><img src="figures/samples.png" alt="samples"><figcaption>30 flow samples from one observation (two different validation observations), with the single MSE chunk and the expert chunk.</figcaption></figure>
+<p>The flow policy gives different chunks for the same observation (average per-action spread 23.3 px at an episode start and 15.5 px mid-episode). The samples are also jagged. Variability alone does not show that every sample is useful; some of it is probably noise from a small network and a coarse 10-step integration.</p>
+
+<h3>Rollouts</h3>
+<figure><img src="figures/flow_strong.png" alt="Flow, strong: reset seed 1010, success after 140 steps."><video src="videos/flow_strong.mp4" controls muted loop playsinline></video><figcaption>Flow, strong: reset seed 1010, success after 140 steps.</figcaption></figure>
+<figure><img src="figures/flow_weak.png" alt="Flow, weak: reset seed 1048, score 0.00. The T is pushed away from the target and not recovered."><video src="videos/flow_weak.mp4" controls muted loop playsinline></video><figcaption>Flow, weak: reset seed 1048, score 0.00. The T is pushed away from the target and not recovered.</figcaption></figure>
+<figure><img src="figures/mse_seed1000.png" alt="Same initial condition, MSE: reset seed 1000, score 0.02."><video src="videos/mse_seed1000.mp4" controls muted loop playsinline></video><figcaption>Same initial condition, MSE: reset seed 1000, score 0.02.</figcaption></figure>
+<figure><img src="figures/flow_seed1000.png" alt="Same initial condition, flow: reset seed 1000, score 0.77."><video src="videos/flow_seed1000.mp4" controls muted loop playsinline></video><figcaption>Same initial condition, flow: reset seed 1000, score 0.77.</figcaption></figure>
+
+<h3>Discussion</h3>
+<p><b>Score.</b> Flow matching was higher in every training seed and has fewer near-total failures (13% of episodes below 0.2, against 37%). It also reaches 0.8 more often (53% against 32%). A possible reason is that it can represent several valid chunks, and its sampling noise lets it leave states where a deterministic policy keeps repeating itself. This was not tested directly.</p>
+<p><b>Success.</b> Success requires more than 95% coverage. Flow reached 0.9 in 34% of episodes but succeeded in only 4.0%, compared with 5.3% for MSE. With so few successes this difference is not conclusive. Jagged samples may make final alignment harder.</p>
+<p><b>Cost.</b> Each flow query needs 10 network evaluations, and took about 4 times as long as an MSE query. Total rollout time differs less because simulation takes most of it.</p>
+<p><b>Limitations.</b> Three training seeds; one data split; checkpoints chosen from 40 candidates on 50 validation episodes, so validation scores are optimistic (they exceed the test scores). The T angle is given in radians and wraps at 2&pi;. Flow validation scores were still trending upward for much of training, so a longer run or wider network might change the numbers. Only K = 8 and N = 10 were tried.</p>
+
+<h2>Credits and references</h2>
+<ul><li>Starter code: UC Berkeley CS 185/285, Spring 2026, Assignment 1: Imitation Learning.</li>
+<li>Simulator: gym-pusht. Demonstrations: the PushT dataset distributed with Diffusion Policy (Chi et al.).</li>
+<li>Lipman et al., Flow Matching for Generative Modeling, ICLR 2023.</li>
+<li>AI assistance: the code and a draft of this page were prepared with the help of Claude (Anthropic).</li></ul>
+</body></html>
